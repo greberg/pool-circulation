@@ -8,7 +8,7 @@ import importlib
 import sys
 import types
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 _PKG_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "pool_circulation"
@@ -179,6 +179,84 @@ class SummerTests(unittest.TestCase):
         self.assertTrue(logic.is_peak_hour(PRICES, 8))
         self.assertFalse(logic.is_peak_hour(PRICES, 2))
         self.assertFalse(logic.is_peak_hour(None, 18))
+
+
+class ThresholdCrossingTests(unittest.TestCase):
+    """Pool water crossing the algae threshold, and guards as a minimum speed."""
+
+    def test_summer_algae_limit_hysteresis(self):
+        s = Settings()
+        # Off: starts only at the threshold
+        self.assertEqual(decide(Inputs(now=at(12), pool_temp=6.9, outdoor_temp=15), s).mode, OFF)
+        self.assertNotEqual(decide(Inputs(now=at(12), pool_temp=7.0, outdoor_temp=15), s).mode, OFF)
+        # Running: keeps going until 0.5 °C below
+        self.assertNotEqual(decide(Inputs(now=at(12), pool_temp=6.6, outdoor_temp=15,
+                                          current_mode=LOW), s).mode, OFF)
+        self.assertEqual(decide(Inputs(now=at(12), pool_temp=6.4, outdoor_temp=15,
+                                       current_mode=LOW), s).mode, OFF)
+
+    def test_frost_guard_does_not_cap_summer_filtration(self):
+        s = Settings(daily_hours=8)
+        cheap = decide(Inputs(now=at(2), pool_temp=12, outdoor_temp=0, prices=PRICES), s)
+        self.assertEqual((cheap.mode, cheap.safety), (MEDIUM, logic.SAFETY_FROST))
+        self.assertEqual(cheap.plan.count(MEDIUM), 8)
+        self.assertNotIn(OFF, cheap.plan)
+        late = decide(Inputs(now=at(23), pool_temp=12, outdoor_temp=0, prices=PRICES,
+                             hours_run=0), s)
+        self.assertEqual((late.mode, late.rule), (MEDIUM, logic.RULE_MUST_RUN))
+
+    def test_guard_still_overrides_off_cooldown_and_manual(self):
+        s = Settings()
+        cold_pool = decide(Inputs(now=at(12), pool_temp=6, outdoor_temp=0), s)          # summer, below algae
+        self.assertEqual((cold_pool.mode, cold_pool.rule), (LOW, logic.SAFETY_FROST))
+        cooldown = decide(Inputs(now=at(12), pool_temp=12, outdoor_temp=0, in_cooldown=True,
+                                 prices=PRICES), s)
+        self.assertEqual(cooldown.mode, LOW)
+        manual = decide(Inputs(now=at(12), pool_temp=3.5, outdoor_temp=-3,
+                               automation_enabled=False, current_mode=LOW), s)
+        self.assertEqual((manual.mode, manual.enforce), (MEDIUM, True))
+
+    def test_burst_beats_guard(self):
+        d = decide(Inputs(now=at(12), season=WINTER, pool_temp=3.5, outdoor_temp=-5,
+                          cover_burst=True), Settings())
+        self.assertEqual((d.mode, d.safety), (HIGH, logic.SAFETY_POOL_CRITICAL))
+
+
+class WarmUpTargetTests(unittest.TestCase):
+    """Pool reaching the algae limit during the day: target covers the rest of it."""
+
+    def test_target_pro_rated_from_warm_time(self):
+        s = Settings(daily_hours=8)
+        full = decide(Inputs(now=at(13), pool_temp=7.5, prices=PRICES), s)
+        self.assertEqual(full.target_hours, 8)
+        half = decide(Inputs(now=at(13), pool_temp=7.5, prices=PRICES, warm_since=at(12)), s)
+        self.assertEqual(half.target_hours, 4)
+        self.assertEqual(decide(Inputs(now=at(13), pool_temp=7.5, warm_since=at(12, 30)),
+                                s).target_hours, 4)               # 3.83 rounds up
+        self.assertEqual(decide(Inputs(now=at(23, 40), pool_temp=7.5, warm_since=at(23, 30)),
+                                s).target_hours, 1)
+        # Midnight, or a time from another day, counts as the whole day
+        self.assertEqual(decide(Inputs(now=at(13), pool_temp=7.5, warm_since=at(0)), s).target_hours, 8)
+        self.assertEqual(decide(Inputs(now=at(13), pool_temp=7.5,
+                                       warm_since=at(12) - timedelta(days=1)), s).target_hours, 8)
+
+    def test_plan_uses_cheapest_hours_after_warm_up(self):
+        s = Settings(daily_hours=8)
+        d = decide(Inputs(now=at(12), pool_temp=7.5, prices=PRICES, warm_since=at(12)), s)
+        self.assertEqual(d.plan[:12], [OFF] * 12)                 # cold then, pump was off
+        self.assertEqual({h for h, m in enumerate(d.plan) if m == MEDIUM}, {14, 21, 22, 23})
+
+    def test_late_warm_up_does_not_catch_up_in_the_evening(self):
+        s = Settings(daily_hours=8)
+        for hour in (17, 19, 20):
+            d = decide(Inputs(now=at(hour), pool_temp=7.5, prices=PRICES, current_mode=LOW,
+                              warm_since=at(11)), s)
+            self.assertFalse(d.must_run, hour)
+            self.assertEqual(d.mode, LOW, hour)
+        # 13–14 ran as planned: 22–23 are cheap planned hours, no catch-up
+        night = decide(Inputs(now=at(22), pool_temp=7.5, prices=PRICES, current_mode=LOW,
+                              warm_since=at(11), hours_run=3), s)
+        self.assertEqual((night.target_hours, night.mode, night.rule), (5, MEDIUM, logic.RULE_SCHEDULE))
 
 
 class PriceTests(unittest.TestCase):

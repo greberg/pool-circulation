@@ -80,7 +80,7 @@ class PoolCirculationModeSensor(_SensorBase):
                 "extra_filter_remaining", "cover_circulation_active", "uv_on",
                 "pool_temp", "outdoor_temp", "price", "price_unit", "is_peak_price",
                 "energy_today", "cost_today",
-                "target_hours", "done_hours", "must_run",
+                "target_hours", "done_hours", "must_run", "warm_since",
                 "in_cooldown", "in_min_on", "unavailable_entities",
                 "actual_speed", "speed_settling", "feedback_value", "feedback_unit",
                 "power", "rpm",

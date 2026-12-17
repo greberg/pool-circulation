@@ -49,7 +49,7 @@ NUMBERS = (
           "algae_threshold", "mdi:bacteria-outline", 2.0, 20.0, 0.5, "°C"),
     # Frost guard: outdoor at or below this → low speed (pipes, pump, filter)
     _Spec(CONF_TEMP_FREEZE_THRESHOLD, DEFAULT_TEMP_FREEZE_THRESHOLD, "Pool Frost Threshold",
-          "freeze_threshold", "mdi:snowflake-thermometer", -10.0, 8.0, 0.5, "°C"),
+          "freeze_threshold", "mdi:snowflake-thermometer", -30.0, 8.0, 0.5, "°C"),
     _Spec(CONF_EXTRA_FILTER_DURATION, DEFAULT_EXTRA_FILTER_DURATION, "Pool Extra Filter Duration",
           "extra_filter_duration", "mdi:timer", 5, 480, 5, "min"),
 )

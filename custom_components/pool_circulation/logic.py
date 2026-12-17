@@ -13,8 +13,11 @@ Winter — heat pump left alone, price ignored, circulation by temperature only:
   algae  pool ≥ algae threshold (default 7 °C) → LOW around the clock
   rest   pool between the critical temp and the algae threshold → OFF
 
-Safety guards (both seasons, override price, timers and automation-off)
------------------------------------------------------------------------
+Safety guards (both seasons) — a minimum speed
+---------------------------------------------
+A guard never slows the pump down, but overrides off, cooldown, minimum
+on-time and automation-off when they would run slower than the guard.
+
 pool_critical   pool ≤ critical temp (default 4 °C) → LOW, or MEDIUM when
                 outdoor is below ``outdoor_medium`` (default 0 °C)
 frost           outdoor ≤ freeze threshold (default 2 °C) → LOW, protects
@@ -24,6 +27,7 @@ Every limit has ``hysteresis`` so the pump does not flap around it.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -81,6 +85,7 @@ class Inputs:
     hours_run: float = 0.0                 # MEDIUM + HIGH hours today
     hours_low: float = 0.0                 # LOW hours today
     prev_safety: str | None = None         # for hysteresis
+    warm_since: datetime | None = None     # when the pool first reached the algae limit today
 
 
 @dataclass
@@ -127,13 +132,21 @@ def safety_mode(inp: Inputs, s: Settings, safety: str) -> str:
     return MODE_MEDIUM if inp.outdoor_temp < limit else MODE_LOW
 
 
-def winter_tier(inp: Inputs, s: Settings) -> str:
-    # Unknown pool temp → assume algae is possible (circulate more, not less)
+def pool_above_algae(inp: Inputs, s: Settings) -> bool:
+    """Pool warm enough for algae — both seasons.
+
+    Starts at the threshold, and a running pump keeps going until the pool is
+    ``hysteresis`` below it, so sensor noise around the limit can't flap the pump.
+    Unknown pool temp counts as warm (circulate more, not less).
+    """
     if inp.pool_temp is None:
-        return TIER_ALGAE
-    # Keep running until the pool is hysteresis below the threshold
+        return True
     limit = s.algae - (s.hysteresis if inp.current_mode != MODE_OFF else 0)
-    return TIER_ALGAE if inp.pool_temp >= limit else TIER_REST
+    return inp.pool_temp >= limit
+
+
+def winter_tier(inp: Inputs, s: Settings) -> str:
+    return TIER_ALGAE if pool_above_algae(inp, s) else TIER_REST
 
 
 def cheapest_hours(prices: list[float], n: int, exclude: set[int] | None = None) -> set[int]:
@@ -150,8 +163,30 @@ def is_peak_hour(prices: list[float] | None, hour: int) -> bool:
     return prices[hour] >= known[min(PEAK_HOURS, len(known)) - 1]
 
 
+def warm_start(inp: Inputs) -> datetime | None:
+    """When today's warm period began, or None when it counts as the whole day."""
+    w = inp.warm_since
+    if w is None or w.date() != inp.now.date() or (w.hour == 0 and w.minute == 0):
+        return None
+    return w
+
+
+def summer_target(inp: Inputs, s: Settings) -> int:
+    """Today's MEDIUM hours, pro-rated when the pool warmed up during the day.
+
+    A pool that reaches the algae limit at noon only has half the day left, so it
+    gets half of ``daily_hours`` (rounded up) — not a full day's catch-up in the
+    expensive evening hours.
+    """
+    w = warm_start(inp)
+    if w is None:
+        return s.daily_hours
+    left = 24 - w.hour - w.minute / 60
+    return min(s.daily_hours, math.ceil(s.daily_hours * left / 24 - 1e-9))
+
+
 def summer_algae_skip(inp: Inputs, s: Settings) -> bool:
-    return inp.pool_temp is not None and inp.pool_temp < s.algae
+    return not pool_above_algae(inp, s)
 
 
 def plan_today(inp: Inputs, s: Settings, safety: str | None, tier: str | None) -> list[str] | None:
@@ -160,7 +195,11 @@ def plan_today(inp: Inputs, s: Settings, safety: str | None, tier: str | None) -
     Returns None when the plan depends on prices that are not available.
     """
     if safety:
-        return [safety_mode(inp, s, safety)] * 24
+        floor = safety_mode(inp, s, safety)
+        normal = plan_today(inp, s, None, tier)
+        if normal is None:
+            return [floor] * 24
+        return [m if _RANK[m] >= _RANK[floor] else floor for m in normal]
 
     if inp.season == SEASON_WINTER:
         return [MODE_LOW if tier == TIER_ALGAE else MODE_OFF] * 24
@@ -172,9 +211,14 @@ def plan_today(inp: Inputs, s: Settings, safety: str | None, tier: str | None) -
     if not prices or len(prices) < 24:
         return None
 
-    medium = cheapest_hours(prices, s.daily_hours)
+    # Warmed up during the day: pick among the hours from then on; the hours
+    # before it were cold and the pump was off
+    w = warm_start(inp)
+    first = 0 if w is None else min(23, w.hour + (1 if w.minute >= 30 else 0))
+    medium = cheapest_hours(prices, summer_target(inp, s), exclude=set(range(first)))
     # Pool warm → never off, so every non-MEDIUM hour is LOW
-    return [MODE_MEDIUM if h in medium else MODE_LOW for h in range(24)]
+    return [MODE_OFF if h < first else MODE_MEDIUM if h in medium else MODE_LOW
+            for h in range(24)]
 
 
 def classify_speed(
@@ -202,11 +246,51 @@ def _fmt(t: float | None) -> str:
 # ---------------------------------------------------------------------------
 # Main decision
 # ---------------------------------------------------------------------------
+_RANK = {MODE_OFF: 0, MODE_LOW: 1, MODE_MEDIUM: 2, MODE_HIGH: 3}
+
+
 def decide(inp: Inputs, s: Settings) -> Decision:
-    winter = inp.season == SEASON_WINTER
+    """Decide the mode. Safety guards set a minimum speed on top of the normal rules.
+
+    A guard never slows the pump down: summer filtration at medium, a catch-up
+    or a burst still runs when it is faster than the guard. When the normal
+    rules want less than the guard — off, low, cooldown, automation off — the
+    guard's speed is enforced.
+    """
     safety = safety_state(inp, s)
-    tier = winter_tier(inp, s) if winter and not safety else None
+    normal = _decide(inp, s)
+    if not safety:
+        return normal
+
+    floor = safety_mode(inp, s, safety)
+    tier = normal.tier
     plan = plan_today(inp, s, safety, tier)
+    if normal.enforce and _RANK[normal.mode] >= _RANK[floor]:
+        normal.safety, normal.plan = safety, plan
+        return normal
+
+    if safety == SAFETY_POOL_CRITICAL:
+        cold = (f"outdoor {_fmt(inp.outdoor_temp)} below {_fmt(s.outdoor_medium)}"
+                if floor == MODE_MEDIUM else f"outdoor {_fmt(inp.outdoor_temp)}")
+        reason = (f"Pool water {_fmt(inp.pool_temp)} ≤ {_fmt(s.pool_critical)}, {cold} — "
+                  f"continuous {floor} speed to prevent freezing")
+    elif safety == SAFETY_FROST:
+        reason = (f"Frost guard: outdoor {_fmt(inp.outdoor_temp)} ≤ {_fmt(s.freeze)} — "
+                  "low speed to keep pipes and pump from freezing")
+    else:
+        reason = "Winter and no outdoor temperature — running low speed to be safe"
+    return Decision(
+        mode=floor, rule=safety, reason=reason, enforce=True, safety=safety, tier=tier,
+        plan=plan, target_hours=normal.target_hours, done_hours=normal.done_hours,
+    )
+
+
+def _decide(inp: Inputs, s: Settings) -> Decision:
+    """The normal rules, without the safety guards."""
+    winter = inp.season == SEASON_WINTER
+    safety = None
+    tier = winter_tier(inp, s) if winter else None
+    plan = plan_today(inp, s, None, tier)
     hour = inp.now.hour
     hour_frac = inp.now.minute / 60
 
@@ -215,7 +299,7 @@ def decide(inp: Inputs, s: Settings) -> Decision:
         target = None
         done = inp.hours_run + inp.hours_low
     else:
-        target = s.daily_hours
+        target = summer_target(inp, s)
         done = inp.hours_run
     counted = (MODE_MEDIUM, MODE_HIGH)
 
@@ -231,22 +315,6 @@ def decide(inp: Inputs, s: Settings) -> Decision:
         return result(MODE_HIGH, RULE_EXTRA_FILTER, "Extra filter running at high speed")
     if inp.cover_burst:
         return result(MODE_HIGH, RULE_COVER_BURST, "Cover opened — 5 min high-speed burst")
-
-    # 3. Safety guards — ignore price, timers and automation-off
-    if safety == SAFETY_POOL_CRITICAL:
-        mode = safety_mode(inp, s, safety)
-        cold = (f"outdoor {_fmt(inp.outdoor_temp)} below {_fmt(s.outdoor_medium)}"
-                if mode == MODE_MEDIUM else f"outdoor {_fmt(inp.outdoor_temp)}")
-        return result(mode, safety,
-                      f"Pool water {_fmt(inp.pool_temp)} ≤ {_fmt(s.pool_critical)}, {cold} — "
-                      f"continuous {mode} speed to prevent freezing")
-    if safety == SAFETY_FROST:
-        return result(MODE_LOW, safety,
-                      f"Frost guard: outdoor {_fmt(inp.outdoor_temp)} ≤ {_fmt(s.freeze)} — "
-                      "low speed to keep pipes and pump from freezing")
-    if safety == SAFETY_SENSOR_FAILSAFE:
-        return result(MODE_LOW, safety,
-                      "Winter and no outdoor temperature — running low speed to be safe")
 
     # 4. Automation off — hold whatever the devices are doing
     if not inp.automation_enabled:

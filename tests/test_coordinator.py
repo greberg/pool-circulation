@@ -578,6 +578,96 @@ class FeedbackTests(unittest.TestCase):
         self.run_async(go())
 
 
+class FrostThresholdEntityTests(unittest.TestCase):
+    """number.pool_frost_threshold writes the option and the pump follows at once."""
+
+    def setUp(self):
+        _STORE.clear()
+        Clock.now = datetime(2026, 11, 13, 11, 30, tzinfo=TZ)
+
+    def test_changing_frost_threshold_takes_effect_immediately(self):
+        async def go():
+            hass = make_hass(outdoor="1", pool="5.5")            # winter rest: off unless frost
+            c = await start(hass, store_winter=True)
+            hass.data = {"pool_circulation": {"e1": c}}
+
+            def update_entry(entry, options):                     # what HA does, then the listener
+                entry.options = options
+                hass.async_create_task(init_mod._async_options_updated(hass, entry))
+            hass.config_entries = types.SimpleNamespace(async_update_entry=update_entry)
+
+            self.assertEqual((c.current_mode, c._safety), ("low", "frost"))
+            hass.config_entries.async_update_entry(c.entry, options={"temp_freeze_threshold": -5.0})
+            await hass.settle()
+            self.assertEqual((c.current_mode, c._safety), ("off", None))
+            self.assertFalse(on(hass, "switch.pump"))
+            self.assertEqual(c.data["thresholds"]["freeze"], -5.0)
+
+            hass.set_state("sensor.outdoor", "-6")
+            await hass.settle()
+            self.assertEqual(c.current_mode, "low")
+            hass.set_state("sensor.outdoor", "-4.6")                # within 0.5 °C hysteresis
+            await hass.settle()
+            self.assertEqual(c.current_mode, "low")
+            hass.set_state("sensor.outdoor", "-4.4")
+            await hass.settle()
+            self.assertEqual(c.current_mode, "off")
+        self.run_async(go())
+
+    def run_async(self, coro):
+        return asyncio.get_event_loop().run_until_complete(coro)
+
+
+class WarmUpTrackingTests(unittest.TestCase):
+    """The coordinator notes when the pool reaches the algae limit, and keeps it."""
+
+    def setUp(self):
+        _STORE.clear()
+        Clock.now = datetime(2026, 11, 13, 9, 0, tzinfo=TZ)
+
+    def test_warm_since_set_on_crossing_kept_and_reset_at_midnight(self):
+        async def go():
+            hass = make_hass(outdoor="12", pool="6.5")
+            c = await start(hass, store_winter=False)
+            self.assertEqual(c.current_mode, "off")
+            self.assertIsNone(c._warm_since)
+            self.assertEqual(c.data["target_hours"], 8)
+
+            Clock.now = datetime(2026, 11, 13, 12, 0, tzinfo=TZ)
+            hass.set_state("sensor.pool", "7.2")
+            await hass.settle()
+            self.assertEqual(c._warm_since, Clock.now)
+            self.assertEqual(c.data["target_hours"], 4)
+            self.assertEqual(c.data["warm_since"], Clock.now.isoformat())
+            self.assertNotEqual(c.current_mode, "off")
+
+            # Cools and warms again: the first time stays
+            Clock.now = datetime(2026, 11, 13, 15, 0, tzinfo=TZ)
+            hass.set_state("sensor.pool", "6.0")
+            await hass.settle()
+            hass.set_state("sensor.pool", "7.3")
+            await hass.settle()
+            self.assertEqual(c._warm_since.hour, 12)
+
+            # Survives a restart
+            await c.async_unload()
+            c2 = await start(make_hass(outdoor="12", pool="7.3"))
+            self.assertEqual(c2._warm_since.hour, 12)
+            self.assertEqual(c2.data["target_hours"], 4)
+
+            # Warm at midnight → whole day
+            Clock.now = datetime(2026, 11, 14, 0, 1, tzinfo=TZ)
+            await c2.hass.tick(Clock.now)
+            await c2.hass.settle()
+            self.assertEqual(c2._warm_since, datetime(2026, 11, 14, tzinfo=TZ))
+            self.assertEqual(c2.data["target_hours"], 8)
+            self.assertIsNone(c2.data["warm_since"])
+        self.run_async(go())
+
+    def run_async(self, coro):
+        return asyncio.get_event_loop().run_until_complete(coro)
+
+
 class ConfigFlowTests(unittest.TestCase):
     def test_flatten_lifts_sections_and_blanks_cleared_devices(self):
         data = flow_mod._flatten({

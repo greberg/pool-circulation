@@ -37,16 +37,17 @@ The sensor `sensor.pool_circulation_reason` always says, in plain words, why the
 | Guard | Condition | Pump |
 |---|---|---|
 | **Pool critical** | Pool water ≤ critical temp (default **4°C** — circulation can fail approaching 3°C) | `low` continuously, `medium` when outdoor is below the medium limit (default **0°C**) |
-| **Frost guard** | Outdoor ≤ frost guard (default **2°C**) | `low`, continuously — protects pipes, pump and filter even when the pool water is not at risk. Set it very low if your plumbing is protected |
+| **Frost guard** | Outdoor ≤ frost guard (default **2°C**) | `low`, continuously — protects pipes, pump and filter even when the pool water is not at risk. Set it very low (down to −30°C) if your plumbing is protected |
 | **Sensor failsafe** | Winter and no outdoor temperature reading | `low`, continuously |
 
-Guards ignore price, cooldown, minimum on-time and the automation switch. They release only once the reading is 0.5°C above the threshold, so the pump does not flap. Extra filter and the cover burst still win, since they run faster anyway.
+Guards set a **minimum** speed: they override off, price, cooldown, minimum on-time and the automation switch, but never slow the pump down — summer filtration at medium, a catch-up, the extra filter and the cover burst still run when they are faster. Guards release only once the reading is 0.5°C above the threshold, so the pump does not flap.
 
 ### Summer
 
-1. Pool water below the algae threshold (default 7°C) → `off` (the frost guard still applies)
+1. Pool water below the algae threshold (default 7°C) → `off` (the frost guard still applies). It starts at the threshold; once running it keeps going until the pool is 0.5°C below it, so sensor noise around 7°C can't flap the pump
 2. Cheapest *daily hours* (default 8) → `medium`, heat pump at its best-price target
 3. Every other hour → `low` — a warm pool is never left standing
+   - Pool reaches the algae threshold during the day (spring warm-up) → the daily hours are pro-rated to what is left of the day, rounded up, and placed in the cheapest of the remaining hours. At 12:00 that is 4 of 8 hours. If the pool cools down and warms up again the same day, the first time counts. The card shows "warm since HH:MM"
 4. Behind on daily hours late in the day → catch up at `medium` (only `low` during the day's 4 priciest hours)
 5. No price list for today → medium until the daily hours are done, then low
 

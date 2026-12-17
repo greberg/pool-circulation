@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -95,7 +95,9 @@ from .const import (
     STORE_KEY,
     STORE_VERSION,
 )
-from .logic import INF, Decision, Inputs, Settings, classify_speed, decide, is_peak_hour
+from .logic import (
+    INF, Decision, Inputs, Settings, classify_speed, decide, is_peak_hour, pool_above_algae,
+)
 from .prices import describe_attrs, extract_today_prices
 
 _LOGGER = logging.getLogger(__name__)
@@ -159,6 +161,10 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
         self._safety: str | None = None
         self._prices: list[float] | None = None
         self._prices_day: date | None = None
+        # When the pool first reached the algae limit today (summer target is
+        # pro-rated from then), and whether it has been below it today
+        self._warm_since: datetime | None = None
+        self._cold_today: bool = False
 
         # Runtime only
         self._ready = False
@@ -302,6 +308,8 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
             self._minutes_low = float(stored.get("minutes_low_today", stored.get("hours_low_today", 0) * 60))
             self._energy_wh = float(stored.get("energy_wh_today", 0))
             self._cost = float(stored.get("cost_today", 0))
+            self._warm_since = _parse_ts(stored.get("warm_since"))
+            self._cold_today = bool(stored.get("cold_today", False))
         if stored.get("prices_date") == today.isoformat() and stored.get("prices"):
             self._prices = [INF if p is None else float(p) for p in stored["prices"]]
             self._prices_day = today
@@ -323,6 +331,8 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
                 "minutes_low_today": round(self._minutes_low, 2),
                 "energy_wh_today": round(self._energy_wh, 1),
                 "cost_today": round(self._cost, 4),
+                "warm_since": _ts(self._warm_since),
+                "cold_today": self._cold_today,
                 # Kept for anyone reading the store file / downgrading
                 "hours_run_today": int(self._minutes_run // 60),
                 "hours_low_today": int(self._minutes_low // 60),
@@ -366,6 +376,8 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
             self._minutes_low = 0.0
             self._energy_wh = 0.0
             self._cost = 0.0
+            self._warm_since = None
+            self._cold_today = False
             midnight = dt_util.start_of_local_day(now)
             prev = max(prev, midnight) if prev else midnight
             self.hass.async_create_task(self._save_state())
@@ -558,7 +570,29 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
             hours_run=self._minutes_run / 60,
             hours_low=self._minutes_low / 60,
             prev_safety=self._safety,
+            warm_since=self._warm_since,
         )
+
+    def _track_warm(self, inp: Inputs, s: Settings, now: datetime) -> None:
+        """Note when the pool first reaches the algae limit today.
+
+        Warm from the first look of the day counts as warm since midnight (full
+        target); warming up after being cold starts the clock now. Cooling down
+        again later keeps the first time — hours already run still count.
+        """
+        if self._warm_since is not None and self._warm_since.date() == now.date():
+            return
+        if not pool_above_algae(inp, s):
+            if not self._cold_today:
+                self._cold_today = True
+                self.hass.async_create_task(self._save_state())
+            return
+        self._warm_since = now if self._cold_today else dt_util.start_of_local_day(now)
+        if self._cold_today:
+            _LOGGER.info("Pool reached the algae limit at %s — daily target pro-rated",
+                         now.strftime("%H:%M"))
+        inp.warm_since = self._warm_since
+        self.hass.async_create_task(self._save_state())
 
     async def async_evaluate_mode(self) -> None:
         """Decide the mode and bring the devices in line with it."""
@@ -570,7 +604,9 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
                 _LOGGER.debug("Waiting for temperature sensors after start")
                 return
             now = dt_util.now()
-            d = decide(self._inputs(now), self._settings())
+            inp, s = self._inputs(now), self._settings()
+            self._track_warm(inp, s, now)
+            d = decide(inp, s)
             self._decision = d
 
             if d.safety != self._safety:
@@ -1027,6 +1063,7 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
             "hours_low_today": self.hours_low_today,
             "hours_total_today": round((self._minutes_run + self._minutes_low) / 60, 2),
             "target_hours": target,
+            "warm_since": _ts(self._warm_since) if self._warm_since and self._warm_since.time() != time(0) else None,
             "done_hours": done,
             "hours_remaining": round(max(0.0, (target or 0) - done), 2),
             "must_run": d.must_run if d else False,

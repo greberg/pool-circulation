@@ -9,7 +9,7 @@
  * automatically when omitted — and an optional `title:`.
  */
 
-const CARD_VERSION = "1.12.0";
+const CARD_VERSION = "1.13.0";
 
 const MODE = {
   off: { label: "Off", color: "var(--pc-off)" },
@@ -229,12 +229,17 @@ class PoolCirculationCard extends PoolCardBase {
       [...outMarks.map(([v, , c]) => [v, c]), [outMax, "var(--pc-ok)"]],
       outMarks.map(([v, label]) => [v, label]));
 
+    // Pool warmed up during the day: the target only covers the rest of it
+    const warmAt = !winter && a.warm_since ? new Date(a.warm_since) : null;
+    const warmFrom = warmAt && !Number.isNaN(warmAt.getTime())
+      ? ` · warm since ${String(warmAt.getHours()).padStart(2, "0")}:${String(warmAt.getMinutes()).padStart(2, "0")}`
+      : "";
     let today;
     if (target === null || target === undefined) {
       today = `<span class="muted">${winter ? "No daily target — running by temperature" : "No daily target"}</span>`;
     } else {
       today = `<div class="bar"><div style="width:${pct}%"></div></div>
-        <span class="muted">${fmtHours(done)} / ${fmtHours(target)} h${a.must_run ? " · catching up" : ""}</span>`;
+        <span class="muted">${fmtHours(done)} / ${fmtHours(target)} h${warmFrom}${a.must_run ? " · catching up" : ""}</span>`;
     }
 
     // Price now, and the pump's energy and cost today (needs a power feedback sensor)

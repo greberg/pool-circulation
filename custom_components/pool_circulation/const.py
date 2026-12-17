@@ -1,7 +1,7 @@
 """Constants for Pool Circulation integration."""
 
 DOMAIN = "pool_circulation"
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 
 # ---------------------------------------------------------------------------
 # Configuration keys — entities
