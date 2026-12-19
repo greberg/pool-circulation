@@ -668,6 +668,51 @@ class WarmUpTrackingTests(unittest.TestCase):
         return asyncio.get_event_loop().run_until_complete(coro)
 
 
+class RestartSensorTests(unittest.TestCase):
+    """A temperature sensor that is slow to come back after a restart must not start the pump."""
+
+    def setUp(self):
+        _STORE.clear()
+        Clock.now = datetime(2026, 12, 19, 10, 35, tzinfo=TZ)
+
+    def test_last_reading_bridges_restart_and_dropout(self):
+        async def go():
+            hass = make_hass(outdoor="4.6", pool="4.8")           # winter rest: off
+            c = await start(hass, store_winter=True)
+            self.assertEqual(c.current_mode, "off")
+            await c.async_unload()
+
+            # Restart: the pool sensor is still unavailable after the 2 min grace
+            Clock.now += timedelta(minutes=2)
+            hass2 = make_hass(outdoor="4.6", pool="4.8")
+            hass2.states.set("sensor.pool", "unavailable")
+            c2 = await start(hass2)
+            for _ in range(4):
+                Clock.now += timedelta(minutes=1)
+                await hass2.tick(Clock.now)
+            await hass2.settle()
+            self.assertEqual(c2.current_mode, "off")
+            self.assertFalse(on(hass2, "switch.pump"))
+            self.assertEqual(c2.data["pool_temp"], 4.8)
+
+            # Back with a real reading: used at once
+            hass2.set_state("sensor.pool", "4.2")
+            await hass2.settle()
+            self.assertEqual(c2.current_mode, "off")
+
+            # Gone for longer than the hold time: unknown pool counts as warm → low
+            hass2.set_state("sensor.pool", "unavailable")
+            for _ in range(16):
+                Clock.now += timedelta(minutes=1)
+                await hass2.tick(Clock.now)
+            await hass2.settle()
+            self.assertEqual(c2.current_mode, "low")
+        self.run_async(go())
+
+    def run_async(self, coro):
+        return asyncio.get_event_loop().run_until_complete(coro)
+
+
 class ConfigFlowTests(unittest.TestCase):
     def test_flatten_lifts_sections_and_blanks_cleared_devices(self):
         data = flow_mod._flatten({

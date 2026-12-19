@@ -265,23 +265,36 @@ def decide(inp: Inputs, s: Settings) -> Decision:
     floor = safety_mode(inp, s, safety)
     tier = normal.tier
     plan = plan_today(inp, s, safety, tier)
-    if normal.enforce and _RANK[normal.mode] >= _RANK[floor]:
+    # Only a faster normal rule (summer medium, catch-up, burst) keeps its own
+    # reason; at the guard's speed the guard is what holds the pump on.
+    if normal.enforce and _RANK[normal.mode] > _RANK[floor]:
         normal.safety, normal.plan = safety, plan
         return normal
 
+    release = s.hysteresis
     if safety == SAFETY_POOL_CRITICAL:
         cold = (f"outdoor {_fmt(inp.outdoor_temp)} below {_fmt(s.outdoor_medium)}"
                 if floor == MODE_MEDIUM else f"outdoor {_fmt(inp.outdoor_temp)}")
-        reason = (f"Pool water {_fmt(inp.pool_temp)} ≤ {_fmt(s.pool_critical)}, {cold} — "
-                  f"continuous {floor} speed to prevent freezing")
+        if inp.pool_temp is not None and inp.pool_temp > s.pool_critical:
+            reason = (f"Pool water {_fmt(inp.pool_temp)}, {cold} — started at "
+                      f"{_fmt(s.pool_critical)}, {floor} speed until the pool is above "
+                      f"{_fmt(s.pool_critical + release)}")
+        else:
+            reason = (f"Pool water {_fmt(inp.pool_temp)} ≤ {_fmt(s.pool_critical)}, {cold} — "
+                      f"continuous {floor} speed to prevent freezing")
     elif safety == SAFETY_FROST:
-        reason = (f"Frost guard: outdoor {_fmt(inp.outdoor_temp)} ≤ {_fmt(s.freeze)} — "
-                  "low speed to keep pipes and pump from freezing")
+        if inp.outdoor_temp is not None and inp.outdoor_temp > s.freeze:
+            reason = (f"Frost guard: outdoor {_fmt(inp.outdoor_temp)}, started at "
+                      f"{_fmt(s.freeze)} — low speed until it is above {_fmt(s.freeze + release)}")
+        else:
+            reason = (f"Frost guard: outdoor {_fmt(inp.outdoor_temp)} ≤ {_fmt(s.freeze)} — "
+                      "low speed to keep pipes and pump from freezing")
     else:
         reason = "Winter and no outdoor temperature — running low speed to be safe"
     return Decision(
         mode=floor, rule=safety, reason=reason, enforce=True, safety=safety, tier=tier,
         plan=plan, target_hours=normal.target_hours, done_hours=normal.done_hours,
+        must_run=normal.must_run,
     )
 
 

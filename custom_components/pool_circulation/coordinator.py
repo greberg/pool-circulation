@@ -90,6 +90,7 @@ from .const import (
     MODE_MEDIUM,
     MODE_OFF,
     SAVE_INTERVAL_MINUTES,
+    TEMP_HOLD_MINUTES,
     SEASON_SUMMER,
     SEASON_WINTER,
     STORE_KEY,
@@ -165,6 +166,9 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
         # pro-rated from then), and whether it has been below it today
         self._warm_since: datetime | None = None
         self._cold_today: bool = False
+        # Last good temperature readings, so a sensor that is slow to come back
+        # after a restart (or drops out briefly) doesn't start the pump
+        self._last_temp: dict[str, tuple[float, datetime]] = {}
 
         # Runtime only
         self._ready = False
@@ -314,6 +318,10 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
             self._prices = [INF if p is None else float(p) for p in stored["prices"]]
             self._prices_day = today
         self._day = today
+        for key, (value, ts) in (stored.get("last_temps") or {}).items():
+            parsed = _parse_ts(ts)
+            if parsed is not None and value is not None:
+                self._last_temp[key] = (float(value), parsed)
 
         _LOGGER.debug(
             "Restored state: mode=%s season=%s run=%.0f min low=%.0f min safety=%s "
@@ -333,6 +341,7 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
                 "cost_today": round(self._cost, 4),
                 "warm_since": _ts(self._warm_since),
                 "cold_today": self._cold_today,
+                "last_temps": {k: [v, _ts(t)] for k, (v, t) in self._last_temp.items()},
                 # Kept for anyone reading the store file / downgrading
                 "hours_run_today": int(self._minutes_run // 60),
                 "hours_low_today": int(self._minutes_low // 60),
@@ -528,7 +537,7 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
         if (dt_util.now() - self._started_at).total_seconds() > _STARTUP_GRACE_SECONDS:
             return False
         return any(
-            self.cfg.get(k) and self._state_float(k) is None
+            self.cfg.get(k) and self._temp(k) is None
             for k in (CONF_SENSOR_POOL_TEMP, CONF_SENSOR_OUTDOOR_TEMP)
         )
 
@@ -558,8 +567,8 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
         return Inputs(
             now=now,
             season=self.season,
-            pool_temp=self._state_float(CONF_SENSOR_POOL_TEMP),
-            outdoor_temp=self._state_float(CONF_SENSOR_OUTDOOR_TEMP),
+            pool_temp=self._temp(CONF_SENSOR_POOL_TEMP),
+            outdoor_temp=self._temp(CONF_SENSOR_OUTDOOR_TEMP),
             prices=self._today_prices(now),
             current_mode=self.current_mode,
             automation_enabled=self.automation_enabled,
@@ -952,6 +961,23 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
         state = self.hass.states.get(entity_id)
         return state is not None and state.state == "on"
 
+    def _temp(self, conf_key: str) -> float | None:
+        """A temperature sensor's value, or its last good reading for a while.
+
+        Bridges a restart or a short dropout (ESP reconnecting): an unknown
+        pool temperature counts as warm and would start the pump — which then
+        has to run its minimum on-time even when the real reading says off.
+        """
+        now = dt_util.now()
+        value = self._state_float(conf_key)
+        if value is not None:
+            self._last_temp[conf_key] = (value, now)
+            return value
+        last = self._last_temp.get(conf_key)
+        if last and timedelta(0) <= now - last[1] <= timedelta(minutes=TEMP_HOLD_MINUTES):
+            return last[0]
+        return None
+
     def _state_float(self, conf_key: str) -> float | None:
         entity_id = self.cfg.get(conf_key)
         if not entity_id:
@@ -1032,8 +1058,8 @@ class PoolCirculationCoordinator(DataUpdateCoordinator):
         now = dt_util.now()
         s = self._settings()
         d = self._decision
-        pool = self._state_float(CONF_SENSOR_POOL_TEMP)
-        outdoor = self._state_float(CONF_SENSOR_OUTDOOR_TEMP)
+        pool = self._temp(CONF_SENSOR_POOL_TEMP)
+        outdoor = self._temp(CONF_SENSOR_OUTDOOR_TEMP)
         prices = self._prices if self._prices_day == now.date() else None
         target = d.target_hours if d else None
         done = d.done_hours if d else 0.0

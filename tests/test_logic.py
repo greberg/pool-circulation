@@ -216,6 +216,21 @@ class ThresholdCrossingTests(unittest.TestCase):
                                automation_enabled=False, current_mode=LOW), s)
         self.assertEqual((manual.mode, manual.enforce), (MEDIUM, True))
 
+    def test_guard_reason_shown_at_guard_speed(self):
+        s = Settings(freeze=3.0, outdoor_medium=2.0)
+        # Started at 4.0, now 4.2 within hysteresis and still in minimum on-time
+        d = decide(Inputs(now=at(10, 40), season=WINTER, pool_temp=4.2, outdoor_temp=4.6,
+                          current_mode=LOW, in_min_on=True,
+                          prev_safety=logic.SAFETY_POOL_CRITICAL), s)
+        self.assertEqual((d.mode, d.rule, d.safety), (LOW, logic.SAFETY_POOL_CRITICAL,
+                                                      logic.SAFETY_POOL_CRITICAL))
+        self.assertIn("until the pool is above 4.5°C", d.reason)
+        self.assertNotIn("≤", d.reason)
+        frost = decide(Inputs(now=at(3), season=WINTER, pool_temp=5.5, outdoor_temp=3.3,
+                              current_mode=LOW, prev_safety=logic.SAFETY_FROST), s)
+        self.assertEqual(frost.rule, logic.SAFETY_FROST)
+        self.assertIn("above 3.5°C", frost.reason)
+
     def test_burst_beats_guard(self):
         d = decide(Inputs(now=at(12), season=WINTER, pool_temp=3.5, outdoor_temp=-5,
                           cover_burst=True), Settings())

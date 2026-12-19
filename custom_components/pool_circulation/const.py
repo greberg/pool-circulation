@@ -1,7 +1,7 @@
 """Constants for Pool Circulation integration."""
 
 DOMAIN = "pool_circulation"
-VERSION = "1.13.0"
+VERSION = "1.13.1"
 
 # ---------------------------------------------------------------------------
 # Configuration keys — entities
@@ -147,6 +147,7 @@ STORE_KEY = "pool_circulation"
 COVER_BURST_MINUTES = 5
 SAVE_INTERVAL_MINUTES = 5          # runtime counters are persisted this often
 MAX_ACCOUNTING_GAP_SECONDS = 300   # longer gaps (HA down) are not counted as runtime
+TEMP_HOLD_MINUTES = 15            # last good temperature is used this long when a sensor drops out
 
 # ---------------------------------------------------------------------------
 # Frontend

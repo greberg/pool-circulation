@@ -42,6 +42,8 @@ The sensor `sensor.pool_circulation_reason` always says, in plain words, why the
 
 Guards set a **minimum** speed: they override off, price, cooldown, minimum on-time and the automation switch, but never slow the pump down — summer filtration at medium, a catch-up, the extra filter and the cover burst still run when they are faster. Guards release only once the reading is 0.5°C above the threshold, so the pump does not flap.
 
+A temperature sensor that drops out — slow to come back after a Home Assistant restart, or an ESP reconnecting — keeps its last good reading for 15 minutes, so a dropout doesn't start the pump. Only after that does a missing reading count: an unknown pool temperature counts as warm, and a missing outdoor reading in winter triggers the sensor failsafe.
+
 ### Summer
 
 1. Pool water below the algae threshold (default 7°C) → `off` (the frost guard still applies). It starts at the threshold; once running it keeps going until the pool is 0.5°C below it, so sensor noise around 7°C can't flap the pump
